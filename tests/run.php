@@ -549,8 +549,112 @@ $backupFake = new class extends BunnyClient {
 config(['filesystems.disks.backups' => ['driver' => 'local', 'root' => $root.'/backups'], 'statamic.bunny-stream.backup_disk' => 'backups']);
 $app->instance(BunnyClient::class, $backupFake);
 $kernel->registerCommand(new Noo\BunnyStream\Console\Commands\BackupCommand);
+check($kernel->call('bunny-stream:backup') !== 0 && $backupFake->sources === [], 'process-local locks cannot protect concurrent backups');
+config(['cache.default' => 'backup-tests', 'cache.stores.backup-tests' => ['driver' => 'file', 'path' => $root.'/storage/framework/cache/backups']]);
 $result = $kernel->call('bunny-stream:backup');
 check($result === 0 && $backupFake->sources === ['kept' => 'original', 'lost' => 'derivative'], 'backup prefers originals: '.$kernel->output());
+$disk = Illuminate\Support\Facades\Storage::disk('backups');
+$backupClient = new class extends BunnyClient {
+    public array $pages = [];
+    public bool $offline = false;
+    public bool $loseLock = false;
+    public function videos(int $page = 1, int $perPage = 100, ?string $search = null): array {
+        return $this->pages[$page - 1] ?? throw new RuntimeException('Unexpected page');
+    }
+    public function downloadSource(string $guid, string $sinkPath, ?array $video = null): string {
+        if ($this->offline) { throw new RuntimeException('offline'); }
+        if ($this->loseLock) {
+            Illuminate\Support\Facades\Cache::lock('bunny-stream:backup:backups')->forceRelease();
+        }
+        file_put_contents($sinkPath, 'replacement');
+        return 'original';
+    }
+};
+$app->instance(BunnyClient::class, $backupClient);
+$pageOne = ['totalItems' => 2, 'items' => [['guid' => 'kept', 'status' => 4]]];
+$pageTwo = ['totalItems' => 2, 'items' => [['guid' => 'lost', 'status' => 3]]];
+foreach ([
+    [['items' => $pageOne['items']]],
+    [$pageOne, ['totalItems' => 2, 'items' => []]],
+    [$pageOne, $pageOne],
+    [$pageOne, array_replace($pageTwo, ['totalItems' => 1])],
+] as $pages) {
+    $backupClient->pages = $pages;
+    check($kernel->call('bunny-stream:backup', ['--cleanup' => true]) !== 0 && $disk->exists('bunny-stream/lost.mp4'), 'incomplete listings cannot remove backups');
+}
+$backupClient->pages = [$pageOne, $pageTwo];
+$backupClient->offline = true;
+$originalJson = $disk->get('bunny-stream/kept.json');
+check($kernel->call('bunny-stream:backup', ['--force' => true]) !== 0 && $disk->get('bunny-stream/kept.mp4') === 'original', 'failed forced download keeps the original backup');
+$backupClient->offline = false;
+$backupClient->loseLock = true;
+check($kernel->call('bunny-stream:backup', ['--force' => true]) !== 0
+    && $disk->get('bunny-stream/kept.mp4') === 'original', 'losing the lock during a download stops publication');
+$backupClient->loseLock = false;
+$unreliable = new class($disk) {
+    public string $failure;
+    public ?Closure $duringPublish = null;
+    public function __construct(private $disk) {}
+    public function __call($method, $args) {
+        if ($method === $this->failure) { return false; }
+        if ($method === 'move' && str_ends_with($args[0], '.mp4.new') && $this->duringPublish) {
+            $result = $this->disk->move(...$args);
+            ($this->duringPublish)();
+            return $result;
+        }
+        if ($this->failure === 'retire' && $method === 'move' && str_ends_with($args[1], '.json.old')) {
+            return false;
+        }
+        if ($this->failure === 'stage-cleanup' && $method === 'put') { return false; }
+        if ($this->failure === 'stage-cleanup' && $method === 'delete') {
+            throw new RuntimeException('staging cleanup unavailable');
+        }
+        if ($this->failure === 'publish' && $method === 'move' && str_ends_with($args[0], '.json.new')) {
+            throw new RuntimeException('publication failed');
+        }
+        return $this->disk->$method(...$args);
+    }
+};
+Illuminate\Support\Facades\Storage::set('backups', $unreliable);
+foreach (['writeStream', 'put', 'retire', 'publish'] as $failure) {
+    $unreliable->failure = $failure;
+    check($kernel->call('bunny-stream:backup', ['--force' => true]) !== 0
+        && $disk->get('bunny-stream/kept.mp4') === 'original' && $disk->get('bunny-stream/kept.json') === $originalJson
+        && count($disk->files('bunny-stream')) === 4, "backup preserves both files on $failure failure");
+}
+$unreliable->failure = 'stage-cleanup';
+$result = $kernel->call('bunny-stream:backup', ['--force' => true]);
+$backupOutput = $kernel->output();
+check($result !== 0 && str_contains($backupOutput, 'Incomplete metadata write')
+    && str_contains($backupOutput, 'staging cleanup unavailable'), 'staging cleanup errors preserve the primary write error');
+$unreliable->failure = 'delete';
+check($kernel->call('bunny-stream:backup', ['--force' => true]) !== 0
+    && str_contains($kernel->output(), '.mp4.old')
+    && $disk->get('bunny-stream/kept.mp4') === 'replacement', 'a rejected cleanup reports the retained paths and keeps the published pair');
+
+$unreliable->failure = '';
+$disk->put('bunny-stream/obsolete.mp4', 'old');
+$blocked = false;
+$unreliable->duringPublish = function () use ($app, $disk, &$blocked) {
+    $other = new Noo\BunnyStream\Console\Commands\BackupCommand;
+    $other->setLaravel($app);
+    $tester = new Symfony\Component\Console\Tester\CommandTester($other);
+    $blocked = ! $disk->exists('bunny-stream/kept.json')
+        && $tester->execute(['--force' => true, '--cleanup' => true]) !== 0
+        && str_contains($tester->getDisplay(), 'Another Bunny backup')
+        && $disk->exists('bunny-stream/obsolete.mp4');
+};
+check($kernel->call('bunny-stream:backup', ['--force' => true]) === 0 && $blocked
+    && $disk->exists('bunny-stream/kept.json'), 'a second backup cannot publish or clean up between the two file moves');
+Illuminate\Support\Facades\Storage::set('backups', $disk);
+$disk->delete('bunny-stream/kept.json');
+$disk->put('bunny-stream/obsolete.mp4', 'old');
+check($kernel->call('bunny-stream:backup', ['--cleanup' => true]) === 0 && $disk->exists('bunny-stream/kept.json')
+    && $disk->exists('bunny-stream/lost.mp4') && ! $disk->exists('bunny-stream/obsolete.mp4'), 'backup repairs missing metadata and prunes only absent videos after all pages');
+$disk->put('bunny-stream/kept.mp4', '');
+check($kernel->call('bunny-stream:backup') === 0 && $disk->get('bunny-stream/kept.mp4') === 'replacement', 'backup replaces zero-byte media even when both files exist');
+config(['cache.default' => 'array']);
+$app->instance(BunnyClient::class, $backupFake);
 // Ordinary saves never fail because a migrated field points at an asset deleted since.
 Blueprint::make('clip')->setNamespace('collections.clips')->setContents(['tabs' => ['main' => ['sections' => [['fields' => [['handle' => 'clip', 'field' => ['type' => 'assets', 'container' => 'videos', 'max_files' => 1, 'bunny_stream_migrated' => '123']]]]]]]])->save();
 Statamic\Facades\Collection::make('clips')->save();

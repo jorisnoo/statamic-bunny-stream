@@ -251,6 +251,12 @@ To write templates that work both before and after migrating a legacy `bunny` fi
 
 These examples assume a single Assets field (`max_files: 1`). Loop through multi-asset fields as usual. Before the first upload is ready, `bunny_stream` is null; after a replacement starts, it continues to expose the previous stream. Existing `bunny` fields and their templates continue to work throughout migration.
 
+## Video backups
+
+Set `BUNNY_STREAM_BACKUP_DISK` to a Laravel disk and run `php artisan bunny-stream:backup`. Use a separate disk root for each library. Workers writing to the same disk must use the same disk name, Laravel cache and cache prefix. Use a cache that supports shared locks, such as Redis or a shared file cache. The command rejects the `array` and `null` stores. The command takes a lock for up to 24 hours and refuses overlapping runs, including cleanup.
+
+Use `--force` to replace complete backups or `--cleanup` to remove videos absent from the complete remote listing. Each replacement stages both files before moving the originals. If the command reports leftover `.old` or `.new` files, verify the published media and metadata before removing those copies.
+
 ## Migrating existing content
 
 Moving a site from legacy `bunny` fields to assets takes two steps:

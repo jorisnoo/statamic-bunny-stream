@@ -1,5 +1,16 @@
 # Changelog
 
+## [2.6.1] - 2026-12-14
+
+### Fixed
+
+- Keep the last good backup when a forced download or write fails. Repair incomplete pairs and report failed writes and temporary-file cleanup.
+- Stop before cleanup when the video listing is incomplete or a backup fails. Overlapping runs on the same backup disk are blocked.
+
+### Upgrade notes
+
+- Use a Laravel cache with shared locks for `bunny-stream:backup`. The `array` and `null` stores cannot coordinate workers. Use the same cache prefix and disk name on every worker writing to that disk.
+
 ## [2.6.0] - 2026-11-23
 
 ### Added
