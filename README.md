@@ -270,6 +270,7 @@ Nothing changes until you run them. **Follow the step-by-step guide in [MIGRATIO
 
 ```bash
 php tests/run.php
+node --test tests/media-browser.mjs
 npm run build
 ```
 

@@ -133,7 +133,11 @@ export default {
             api.get(`${this.bunnyEndpoint}?${params}`)
                 .then((data) => {
                     if (request !== this.request) return;
-                    this.maxPage = Math.ceil(data.totalItems / this.itemsPerPage);
+                    this.maxPage = Math.max(1, Math.ceil(data.totalItems / this.itemsPerPage));
+                    if (this.page > this.maxPage) {
+                        this.page = this.maxPage;
+                        if (data.totalItems > 0) return this.getVideos();
+                    }
                     this.result = data;
                 })
                 .catch((error) => {
