@@ -268,6 +268,8 @@ Nothing changes until you run them. **Follow the step-by-step guide in [MIGRATIO
 
 ### Development checks
 
+Use Node.js 26 to build the control panel assets.
+
 ```bash
 php tests/run.php
 node --test tests/media-browser.mjs
