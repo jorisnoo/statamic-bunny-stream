@@ -544,6 +544,18 @@ $readyAs($secondGuid);
 Queue::pushed(SyncVideo::class)->last()->handle(new BunnyClient);
 $data = Asset::find($swap->id())->get('bunny_stream');
 check($data['state'] === 'ready' && $data['guid'] === $secondGuid && in_array($firstGuid, $data['legacy_guids'], true), 'reupload swaps to the new stream once ready');
+$pushed = Queue::pushed(SyncVideo::class)->count();
+(new Statamic\Actions\DuplicateAsset)->run(collect([Asset::find($swap->id())]), []);
+$copy = Asset::find('videos::swap-1.mp4');
+$copyData = $copy->get('bunny_stream');
+check(Queue::pushed(SyncVideo::class)->count() === $pushed + 1 && Queue::pushed(SyncVideo::class)->last()->assetId === $copy->id()
+    && $copyData['state'] === 'queued' && $copyData['key'] !== $data['key'] && $copyData['generation'] !== $data['generation']
+    && ! $copyData['guid'] && ! $copyData['legacy_guids'], 'duplicate queues a separate stream without inheriting any GUIDs');
+$copyGuid = '12345678-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+$readyAs($copyGuid);
+Queue::pushed(SyncVideo::class)->last()->handle(new BunnyClient);
+check(Streams::video(Asset::find($copy->id())->get('bunny_stream'))->guid() === $copyGuid
+    && Asset::find($swap->id())->get('bunny_stream') === $data, 'duplicate plays independently and leaves the original unchanged');
 $container->disk()->put('newer.mp4', $fixture);
 $newer = Asset::make()->container($container)->path('newer.mp4');
 $newer->saveQuietly();
