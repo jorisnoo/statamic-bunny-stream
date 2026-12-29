@@ -57,7 +57,7 @@ To add a custom hostname you can do the following:
 2. At Pull zone click `Manage`
 3. Create a CName entry in your DNS settings pointing to the displayed bunny CDN hostname
 4. Enter your custom hostname in the bunny settings and activate SSL
-5. Use your custom hostname in the .env `BUNNY_CDN_HOSTNAME=yourcdnhostname`
+5. Use your custom hostname in the .env `BUNNY_STREAM_CDN_HOSTNAME=yourcdnhostname`
 
 Now your videos are delivered over your custom hostname.
 
