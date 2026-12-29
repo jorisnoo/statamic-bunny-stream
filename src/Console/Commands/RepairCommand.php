@@ -107,7 +107,7 @@ class RepairCommand extends Command
                 'source' => $source,
                 'metadata' => $ready || ($previous === null && ! $resumeUpload) ? $video : ($data['metadata'] ?? null),
                 'pending_metadata' => ! $ready && ! $resumeUpload && $previous !== null ? $video : null,
-                'error' => null,
+                'error' => $resumeUpload ? 'Video recovered. Use Retry sync to upload the source.' : null,
             ]))->saveQuietly()) {
                 $this->warn($id.': unable to save the recovered stream.');
                 continue;

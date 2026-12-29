@@ -815,16 +815,20 @@ $titledGuid = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb';
 $staleRepairGuid = 'cccccccc-1111-4111-8111-cccccccccccc';
 $duplicateRepairGuid = 'dddddddd-1111-4111-8111-dddddddddddd';
 $staleRepairPath = 'bunny-stream/123/'.$staleRepairGuid.'.mp4';
-foreach (['bunny-stream/123/'.$repairGuid.'.mp4', 'film-lost.mp4', 'twice.mp4', $staleRepairPath, 'a/shared.mp4', 'b/shared.mp4'] as $path) {
+foreach (['bunny-stream/123/'.$repairGuid.'.mp4', 'film-lost.mp4', 'interrupted.mp4', 'twice.mp4', $staleRepairPath, 'a/shared.mp4', 'b/shared.mp4'] as $path) {
     $container->disk()->put($path, file_get_contents(__DIR__.'/fixtures/video.mp4').($path === $staleRepairPath ? 'changed local bytes' : ''));
     Asset::make()->container($container)->path($path)->saveQuietly();
 }
+$interrupted = Asset::find('videos::interrupted.mp4');
+$interrupted->set('bunny_stream', ['key' => 'interrupted', 'library_id' => '123', 'state' => 'creating',
+    'generation' => '12345678-1234-4234-8234-123456789012', 'error' => 'Creation interrupted'])->saveQuietly();
 $repairFake = new class($repairGuid, $titledGuid, $staleRepairGuid, $duplicateRepairGuid) extends BunnyClient {
     public function __construct(private $imported, private $titled, private $stale, private $duplicate) {}
     public function downloadOriginal(string $guid, string $sinkPath): void { copy(__DIR__.'/fixtures/video.mp4', $sinkPath); }
     public function isConfigured(): bool { return true; }
     public function videos(int $page = 1, int $perPage = 100, ?string $search = null): array {
-        return ['totalItems' => 6, 'items' => [
+        return ['totalItems' => 7, 'items' => [
+            ['guid' => '22222222-abcd-4222-8222-123456789012', 'title' => 'interrupted.mp4 [12345678-1234-4234-8234-123456789012]', 'status' => 0],
             ['guid' => $this->imported, 'title' => 'Anything', 'status' => 4],
             ['guid' => $this->titled, 'title' => 'film-lost.mp4 [cccccccc-3333-4333-8333-cccccccccccc]', 'status' => 4],
             ['guid' => 'dddddddd-4444-4444-8444-dddddddddddd', 'title' => 'twice.mp4 [eeeeeeee-5555-4555-8555-eeeeeeeeeeee]', 'status' => 4],
@@ -846,6 +850,13 @@ check($recovered['guid'] === $titledGuid && $recovered['generation'] === 'cccccc
 check(Asset::find('videos::twice.mp4')->get('bunny_stream') === null && str_contains($output, 'twice.mp4: 2 possible'), 'repair leaves ambiguous matches alone: '.$output);
 check(Asset::find('videos::'.$staleRepairPath)->get('bunny_stream') === null, 'repair does not link a replaced source to the old import-path GUID');
 check(Asset::find('videos::a/shared.mp4')->get('bunny_stream') === null && Asset::find('videos::b/shared.mp4')->get('bunny_stream') === null, 'repair does not resolve reverse collisions by iteration order');
+$repaired = Asset::find($interrupted->id())->get('bunny_stream');
+check($repaired['state'] === 'uploading' && ! empty($repaired['error']) && $repaired['pending_guid'] === '22222222-abcd-4222-8222-123456789012', 'repair leaves Retry sync available for the recovered empty video');
+$retryRepair = Illuminate\Http\Request::create('/bunny/asset-stream', 'POST', ['asset' => $interrupted->id(), 'action' => 'retry']);
+$retryRepair->setUserResolver(fn () => $admin);
+$response = $controller($retryRepair, $repairFake);
+check($response['error'] === null && Queue::pushed(SyncVideo::class)->filter(fn ($job) => $job->assetId === $interrupted->id()
+    && $job->generation === $repaired['generation'])->count() === 1, 'retry after repair resumes the recovered generation once');
 // Large uploads go from the browser to Bunny; a queued job then copies the video into the container.
 Statamic\Facades\Role::make('uploader')->title('Uploader')->permissions(['access cp', 'view videos assets', 'upload videos assets'])->save();
 $uploader = Statamic\Facades\User::make()->email('uploader@example.test')->assignRole('uploader');
