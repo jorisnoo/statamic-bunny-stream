@@ -488,12 +488,41 @@ $admin = Statamic\Facades\User::make()->email('admin@example.test')->makeSuper()
 $admin->save();
 $app['auth']->setUser($admin);
 $retry = fn () => tap(Illuminate\Http\Request::create('/bunny/asset-stream', 'POST', ['asset' => $syncAsset->id(), 'action' => 'retry']), fn ($r) => $r->setUserResolver(fn () => $admin));
+$queueOutage = function ($request) use ($app, $controller) {
+    $id = $request->input('asset');
+    $before = Streams::persisted(Asset::find($id));
+    $queue = Queue::getFacadeRoot();
+    Queue::swap(new class($app) extends Illuminate\Support\Testing\Fakes\QueueFake {
+        public function push($job, $data = '', $queue = null) { throw new RuntimeException('Queue offline'); }
+    });
+    try {
+        $controller($request, new BunnyClient);
+        throw new Exception('Queue outage ignored');
+    } catch (Symfony\Component\HttpKernel\Exception\HttpException $e) {
+        check($e->getStatusCode() === 409 && $e->getMessage() === 'Queue offline' && Streams::persisted(Asset::find($id)) === $before,
+            $request->input('action').' preserves '.($before['state'] ?? 'missing').' record during queue outage');
+    } finally {
+        Queue::swap($queue);
+    }
+};
+$queueOutage($retry());
 $pushed = Queue::pushed(SyncVideo::class)->count();
 $response = $controller($retry(), new BunnyClient);
 check($response['state'] === 'queued' && $response['error'] === null && Queue::pushed(SyncVideo::class)->count() === $pushed + 1, 'retry queues an unsynced upload');
 Asset::find($syncAsset->id())->set('bunny_stream', array_merge(Asset::find($syncAsset->id())->get('bunny_stream'), ['state' => 'uploading', 'error' => 'Transfer failed']))->saveQuietly();
+$queueOutage($retry());
 $response = $controller($retry(), new BunnyClient);
 check($response['state'] === 'uploading' && $response['error'] === null, 'retry clears the previous error so the editor keeps polling');
+$uncertainJob->failed(new RuntimeException('Creation interrupted'));
+$attachGuid = '44444444-eeee-4444-8444-aaaaaaaaaaaa';
+fakeHttp(fn () => Http::response(['title' => 'uncertain.mp4 ['.$uncertainJob->generation.']']));
+$attach = Illuminate\Http\Request::create('/bunny/asset-stream', 'POST', ['asset' => $uncertain->id(), 'action' => 'attach', 'guid' => $attachGuid]);
+$attach->setUserResolver(fn () => $admin);
+$queueOutage($attach);
+$pushed = Queue::pushed(SyncVideo::class)->count();
+$response = $controller($attach, new BunnyClient);
+check($response['error'] === null && Asset::find($uncertain->id())->get('bunny_stream')['pending_guid'] === $attachGuid
+    && Queue::pushed(SyncVideo::class)->count() === $pushed + 1, 'attach queues the matched video once after recovery');
 // Statamic's own Reupload and Replace flows keep the old stream online until the new one is ready.
 config(['statamic.bunny-stream.asset_containers' => ['videos']]);
 $fixture = file_get_contents(__DIR__.'/fixtures/video.mp4');
