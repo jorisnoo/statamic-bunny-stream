@@ -276,6 +276,14 @@ If the command is interrupted, for example by a crash or a full disk, resume it 
 php artisan bunny-stream:migrate-fields --resume=migration-20261012-193301-f4daa9a6
 ```
 
+If resume or rollback reports `Another migration is running.`, keep the site frozen. Both commands share a lock that expires one hour after acquisition. Confirm that no migration or rollback process is running on **any** host and prevent other operators or scheduled tasks from starting one. Only then, from the same application and cache environment, release the stale lock and retry your command.
+
+```bash
+php artisan tinker --execute="Cache::lock('bunny-stream:migrate')->forceRelease();"
+```
+
+If you cannot confirm that the previous process stopped, do not release the lock or start another writer.
+
 Resume first checks every file. Each file is replaced atomically and is accepted on resume only if it still exactly matches its "before" or "after" state. The command refuses to continue if anything else changed it.
 
 ## 9. Verify
@@ -335,6 +343,7 @@ To undo the whole move, also remove the container from `asset_containers`. Impor
 |---|---|
 | `Enter maintenance mode and stop content writers/queue workers…` | Run `php artisan down` first. Only `--dry-run` works while the site is up. |
 | `Select --field=handle …` | Pass at least one `--field`. |
+| `Another migration is running.` | A migration or rollback holds the lock. After a crash, follow the stale lock instructions above under `--resume` before retrying either command. |
 | `Specify an enabled --container.` | Pass `--container`. It has to be listed in `asset_containers`. |
 | `Override the addon fieldset statamic-bunny-stream::bunny_video…` | Copy the bundled fieldset to the override path printed in the message (see step 7). |
 | `Publish the blueprint/fieldset before migration: …` | The definition lives in `vendor/`. Publish or override it into `resources/`. |

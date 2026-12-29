@@ -9,6 +9,12 @@ class Subscriber
     public function subscribe($events): void
     {
         $events->listen(Events\AssetUploaded::class, fn ($e) => Streams::queueFromEvent($e->asset));
+        // Statamic's DuplicateAsset saves a copy without firing AssetUploaded.
+        $events->listen(Events\AssetCreated::class, function ($e) {
+            if ($e->asset->get('duplicated_from')) {
+                Streams::queueFromEvent($e->asset);
+            }
+        });
         $events->listen(Events\AssetReuploaded::class, fn ($e) => Streams::queueFromEvent($e->asset, true));
         $events->listen(Events\AssetReplaced::class, function ($e) {
             $new = Streams::fresh($e->newAsset->id());
@@ -65,7 +71,7 @@ class Subscriber
         $events->listen(Events\AssetContainerBlueprintFound::class, function ($e) {
             if (in_array($e->container?->handle(), config('statamic.bunny-stream.asset_containers', []), true)) {
                 $e->blueprint->ensureField('bunny_stream', [
-                    'type' => 'bunny_stream', 'display' => __('Video stream'), 'listable' => false,
+                    'type' => 'bunny_stream', 'display' => __('Video stream'), 'listable' => false, 'duplicate' => false,
                 ]);
             }
         });

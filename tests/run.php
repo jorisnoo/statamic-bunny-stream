@@ -229,6 +229,13 @@ foreach ($migratedRun['files'] as $change) { if ($change['path'] === $revision->
 
 $runs = glob(Journal::directory().'/migration-*.json');
 $run = basename(end($runs), '.json');
+// Simulate a crashed writer leaving its lock behind, then follow the documented recovery.
+Illuminate\Support\Facades\Cache::lock('bunny-stream:migrate', 3600)->get();
+foreach (['migrate-fields' => ['--resume' => $run], 'rollback' => ['run' => $run]] as $command => $arguments) {
+    check($kernel->call('bunny-stream:'.$command, $arguments) === 1 && str_contains($kernel->output(), 'Another migration is running'), $command.' respects the shared migration lock');
+}
+Illuminate\Support\Facades\Cache::lock('bunny-stream:migrate')->forceRelease();
+check($kernel->call('bunny-stream:migrate-fields', ['--resume' => $run]) === 0, 'resume after releasing the abandoned lock: '.$kernel->output());
 $result = $kernel->call('bunny-stream:rollback', ['run' => $run]);
 check($result === 0 && file_get_contents($entryPath) === $entryBefore, 'command rollback restores entry');
 check(file_get_contents($fieldset->path()) === $fieldsetBefore, 'command rollback restores shared fieldset');
@@ -481,12 +488,41 @@ $admin = Statamic\Facades\User::make()->email('admin@example.test')->makeSuper()
 $admin->save();
 $app['auth']->setUser($admin);
 $retry = fn () => tap(Illuminate\Http\Request::create('/bunny/asset-stream', 'POST', ['asset' => $syncAsset->id(), 'action' => 'retry']), fn ($r) => $r->setUserResolver(fn () => $admin));
+$queueOutage = function ($request) use ($app, $controller) {
+    $id = $request->input('asset');
+    $before = Streams::persisted(Asset::find($id));
+    $queue = Queue::getFacadeRoot();
+    Queue::swap(new class($app) extends Illuminate\Support\Testing\Fakes\QueueFake {
+        public function push($job, $data = '', $queue = null) { throw new RuntimeException('Queue offline'); }
+    });
+    try {
+        $controller($request, new BunnyClient);
+        throw new Exception('Queue outage ignored');
+    } catch (Symfony\Component\HttpKernel\Exception\HttpException $e) {
+        check($e->getStatusCode() === 409 && $e->getMessage() === 'Queue offline' && Streams::persisted(Asset::find($id)) === $before,
+            $request->input('action').' preserves '.($before['state'] ?? 'missing').' record during queue outage');
+    } finally {
+        Queue::swap($queue);
+    }
+};
+$queueOutage($retry());
 $pushed = Queue::pushed(SyncVideo::class)->count();
 $response = $controller($retry(), new BunnyClient);
 check($response['state'] === 'queued' && $response['error'] === null && Queue::pushed(SyncVideo::class)->count() === $pushed + 1, 'retry queues an unsynced upload');
 Asset::find($syncAsset->id())->set('bunny_stream', array_merge(Asset::find($syncAsset->id())->get('bunny_stream'), ['state' => 'uploading', 'error' => 'Transfer failed']))->saveQuietly();
+$queueOutage($retry());
 $response = $controller($retry(), new BunnyClient);
 check($response['state'] === 'uploading' && $response['error'] === null, 'retry clears the previous error so the editor keeps polling');
+$uncertainJob->failed(new RuntimeException('Creation interrupted'));
+$attachGuid = '44444444-eeee-4444-8444-aaaaaaaaaaaa';
+fakeHttp(fn () => Http::response(['title' => 'uncertain.mp4 ['.$uncertainJob->generation.']']));
+$attach = Illuminate\Http\Request::create('/bunny/asset-stream', 'POST', ['asset' => $uncertain->id(), 'action' => 'attach', 'guid' => $attachGuid]);
+$attach->setUserResolver(fn () => $admin);
+$queueOutage($attach);
+$pushed = Queue::pushed(SyncVideo::class)->count();
+$response = $controller($attach, new BunnyClient);
+check($response['error'] === null && Asset::find($uncertain->id())->get('bunny_stream')['pending_guid'] === $attachGuid
+    && Queue::pushed(SyncVideo::class)->count() === $pushed + 1, 'attach queues the matched video once after recovery');
 // Statamic's own Reupload and Replace flows keep the old stream online until the new one is ready.
 config(['statamic.bunny-stream.asset_containers' => ['videos']]);
 $fixture = file_get_contents(__DIR__.'/fixtures/video.mp4');
@@ -508,6 +544,18 @@ $readyAs($secondGuid);
 Queue::pushed(SyncVideo::class)->last()->handle(new BunnyClient);
 $data = Asset::find($swap->id())->get('bunny_stream');
 check($data['state'] === 'ready' && $data['guid'] === $secondGuid && in_array($firstGuid, $data['legacy_guids'], true), 'reupload swaps to the new stream once ready');
+$pushed = Queue::pushed(SyncVideo::class)->count();
+(new Statamic\Actions\DuplicateAsset)->run(collect([Asset::find($swap->id())]), []);
+$copy = Asset::find('videos::swap-1.mp4');
+$copyData = $copy->get('bunny_stream');
+check(Queue::pushed(SyncVideo::class)->count() === $pushed + 1 && Queue::pushed(SyncVideo::class)->last()->assetId === $copy->id()
+    && $copyData['state'] === 'queued' && $copyData['key'] !== $data['key'] && $copyData['generation'] !== $data['generation']
+    && ! $copyData['guid'] && ! $copyData['legacy_guids'], 'duplicate queues a separate stream without inheriting any GUIDs');
+$copyGuid = '12345678-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+$readyAs($copyGuid);
+Queue::pushed(SyncVideo::class)->last()->handle(new BunnyClient);
+check(Streams::video(Asset::find($copy->id())->get('bunny_stream'))->guid() === $copyGuid
+    && Asset::find($swap->id())->get('bunny_stream') === $data, 'duplicate plays independently and leaves the original unchanged');
 $container->disk()->put('newer.mp4', $fixture);
 $newer = Asset::make()->container($container)->path('newer.mp4');
 $newer->saveQuietly();
@@ -525,6 +573,50 @@ check($data['state'] === 'ready' && $data['guid'] === $thirdGuid && ! array_diff
 $dbAsset = new class extends Statamic\Assets\Asset { public function metaPath() { return $this->path(); } };
 $dbAsset->container($container)->path('newer.mp4')->set('bunny_stream', ['state' => 'stale'])->syncOriginal();
 check(Streams::persisted($dbAsset) === Asset::find('videos::newer.mp4')->get('bunny_stream'), 'database-backed assets read their stored stream, not the media file');
+$dbNew = new class extends Statamic\Assets\Asset { public function metaPath() { return $this->path(); } };
+$dbNew->container($container)->path('unsaved-copy.mp4')->set('bunny_stream', $data);
+check(Streams::persisted($dbNew) === null, 'unsaved database-backed assets have no persisted stream');
+$dbStore = new class extends Statamic\Assets\Asset {
+    public static array $records = [];
+    public function metaPath() { return $this->path(); }
+    protected function metaExists() { return isset(self::$records[$this->id()]); }
+    public function meta($key = null) {
+        $meta = self::$records[$this->id()] ?? ['data' => $this->data->all()];
+        return is_null($key) ? $meta : Statamic\Support\Arr::get($meta, $key);
+    }
+    public function writeMeta($meta) { self::$records[$this->id()] = $meta; }
+};
+$assetClass = get_class(app(Statamic\Contracts\Assets\Asset::class));
+$app->bind(Statamic\Contracts\Assets\Asset::class, get_class($dbStore));
+try {
+    $container->disk()->put('db-orig.mp4', $fixture);
+    $dbOrig = Asset::make()->container($container)->path('db-orig.mp4')->set('bunny_stream', $data);
+    $dbOrig->saveQuietly();
+    $pushed = Queue::pushed(SyncVideo::class)->count();
+    (new Statamic\Actions\DuplicateAsset)->run(collect([Asset::find($dbOrig->id())]), []);
+    $dbCopy = Asset::find('videos::db-orig-1.mp4');
+    $dbCopyData = $dbCopy->get('bunny_stream');
+    check(Queue::pushed(SyncVideo::class)->count() === $pushed + 1 && Queue::pushed(SyncVideo::class)->last()->assetId === $dbCopy->id()
+        && $dbCopyData['state'] === 'queued' && $dbCopyData['key'] !== $data['key'] && $dbCopyData['generation'] !== $data['generation']
+        && ! $dbCopyData['guid'] && ! $dbCopyData['legacy_guids']
+        && Asset::find($dbOrig->id())->get('bunny_stream') === $data, 'database-backed duplicate queues an independent stream');
+    // Also cover custom blueprints where bunny_stream is passed through DuplicateAsset without duplicate: false.
+    $container->disk()->put('db-orig-2.mp4', $fixture);
+    $pushed = Queue::pushed(SyncVideo::class)->count();
+    $dbCustomCopy = Asset::make()->container($container)->path('db-orig-2.mp4')
+        ->data(['bunny_stream' => $data, 'duplicated_from' => $dbOrig->id()]);
+    $dbCustomCopy->save();
+    $dbCustomData = Asset::find('videos::db-orig-2.mp4')->get('bunny_stream');
+    check(Queue::pushed(SyncVideo::class)->count() === $pushed + 1 && Queue::pushed(SyncVideo::class)->last()->assetId === $dbCustomCopy->id()
+        && $dbCustomData['state'] === 'queued' && $dbCustomData['key'] !== $data['key'] && $dbCustomData['generation'] !== $data['generation']
+        && ! $dbCustomData['guid'] && ! $dbCustomData['legacy_guids'], 'database-backed duplicate strips inherited stream even if copied by blueprint');
+    foreach (['videos::db-orig.mp4', 'videos::db-orig-1.mp4', 'videos::db-orig-2.mp4'] as $id) {
+        Asset::find($id)?->deleteQuietly();
+    }
+    $dbStore::$records = [];
+} finally {
+    $app->bind(Statamic\Contracts\Assets\Asset::class, $assetClass);
+}
 // Without asset containers the dashboard keeps deleting immediately.
 config(['statamic.bunny-stream.asset_containers' => [], 'statamic.bunny-stream.delete_remote' => false]);
 $deletes = [];
@@ -767,16 +859,20 @@ $titledGuid = 'bbbbbbbb-2222-4222-8222-bbbbbbbbbbbb';
 $staleRepairGuid = 'cccccccc-1111-4111-8111-cccccccccccc';
 $duplicateRepairGuid = 'dddddddd-1111-4111-8111-dddddddddddd';
 $staleRepairPath = 'bunny-stream/123/'.$staleRepairGuid.'.mp4';
-foreach (['bunny-stream/123/'.$repairGuid.'.mp4', 'film-lost.mp4', 'twice.mp4', $staleRepairPath, 'a/shared.mp4', 'b/shared.mp4'] as $path) {
+foreach (['bunny-stream/123/'.$repairGuid.'.mp4', 'film-lost.mp4', 'interrupted.mp4', 'twice.mp4', $staleRepairPath, 'a/shared.mp4', 'b/shared.mp4'] as $path) {
     $container->disk()->put($path, file_get_contents(__DIR__.'/fixtures/video.mp4').($path === $staleRepairPath ? 'changed local bytes' : ''));
     Asset::make()->container($container)->path($path)->saveQuietly();
 }
+$interrupted = Asset::find('videos::interrupted.mp4');
+$interrupted->set('bunny_stream', ['key' => 'interrupted', 'library_id' => '123', 'state' => 'creating',
+    'generation' => '12345678-1234-4234-8234-123456789012', 'error' => 'Creation interrupted'])->saveQuietly();
 $repairFake = new class($repairGuid, $titledGuid, $staleRepairGuid, $duplicateRepairGuid) extends BunnyClient {
     public function __construct(private $imported, private $titled, private $stale, private $duplicate) {}
     public function downloadOriginal(string $guid, string $sinkPath): void { copy(__DIR__.'/fixtures/video.mp4', $sinkPath); }
     public function isConfigured(): bool { return true; }
     public function videos(int $page = 1, int $perPage = 100, ?string $search = null): array {
-        return ['totalItems' => 6, 'items' => [
+        return ['totalItems' => 7, 'items' => [
+            ['guid' => '22222222-abcd-4222-8222-123456789012', 'title' => 'interrupted.mp4 [12345678-1234-4234-8234-123456789012]', 'status' => 0],
             ['guid' => $this->imported, 'title' => 'Anything', 'status' => 4],
             ['guid' => $this->titled, 'title' => 'film-lost.mp4 [cccccccc-3333-4333-8333-cccccccccccc]', 'status' => 4],
             ['guid' => 'dddddddd-4444-4444-8444-dddddddddddd', 'title' => 'twice.mp4 [eeeeeeee-5555-4555-8555-eeeeeeeeeeee]', 'status' => 4],
@@ -798,6 +894,13 @@ check($recovered['guid'] === $titledGuid && $recovered['generation'] === 'cccccc
 check(Asset::find('videos::twice.mp4')->get('bunny_stream') === null && str_contains($output, 'twice.mp4: 2 possible'), 'repair leaves ambiguous matches alone: '.$output);
 check(Asset::find('videos::'.$staleRepairPath)->get('bunny_stream') === null, 'repair does not link a replaced source to the old import-path GUID');
 check(Asset::find('videos::a/shared.mp4')->get('bunny_stream') === null && Asset::find('videos::b/shared.mp4')->get('bunny_stream') === null, 'repair does not resolve reverse collisions by iteration order');
+$repaired = Asset::find($interrupted->id())->get('bunny_stream');
+check($repaired['state'] === 'uploading' && ! empty($repaired['error']) && $repaired['pending_guid'] === '22222222-abcd-4222-8222-123456789012', 'repair leaves Retry sync available for the recovered empty video');
+$retryRepair = Illuminate\Http\Request::create('/bunny/asset-stream', 'POST', ['asset' => $interrupted->id(), 'action' => 'retry']);
+$retryRepair->setUserResolver(fn () => $admin);
+$response = $controller($retryRepair, $repairFake);
+check($response['error'] === null && Queue::pushed(SyncVideo::class)->filter(fn ($job) => $job->assetId === $interrupted->id()
+    && $job->generation === $repaired['generation'])->count() === 1, 'retry after repair resumes the recovered generation once');
 // Large uploads go from the browser to Bunny; a queued job then copies the video into the container.
 Statamic\Facades\Role::make('uploader')->title('Uploader')->permissions(['access cp', 'view videos assets', 'upload videos assets'])->save();
 $uploader = Statamic\Facades\User::make()->email('uploader@example.test')->assignRole('uploader');

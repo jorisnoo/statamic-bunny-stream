@@ -30,29 +30,15 @@ class AssetStreamController extends CpController
             }
             switch ($action) {
                 case 'retry':
-                    try {
-                        $failedDirectEncode = ! empty($data['direct_upload']) && empty($data['placeholder'])
-                            && ($data['state'] ?? null) === 'remote_unready'
-                            && in_array((int) ($data['pending_metadata']['status'] ?? -1), [5, 6], true);
-                        if (($data['state'] ?? 'not_synced') === 'not_synced' || $failedDirectEncode) {
-                            Streams::queue($asset, true);
-                        } else {
-                            // Clear the previous failure so the editor keeps polling the new attempt.
-                            $asset->set('bunny_stream', array_merge($data, ['error' => null]))->saveQuietly();
-                            Streams::dispatch($asset);
-                        }
-                    } catch (\RuntimeException $e) {
-                        abort(409, $e->getMessage());
-                    }
-                    break;
                 case 'attach':
-                    $values = $request->validate(['guid' => ['required', 'uuid']]);
-                    abort_unless(($data['state'] ?? '') === 'creating', 409);
-                    $video = $bunny->video($values['guid']);
-                    abort_unless(str_contains($video['title'] ?? '', '['.$data['generation'].']'), 422, 'Video does not match this upload generation.');
-                    $data = array_merge($data, ['pending_guid' => $values['guid'], 'state' => 'uploading', 'error' => null]);
-                    $asset->set('bunny_stream', $data)->saveQuietly();
-                    Streams::dispatch($asset);
+                    $attach = null;
+                    if ($action === 'attach') {
+                        $attach = $request->validate(['guid' => ['required', 'uuid']])['guid'];
+                        abort_unless(($data['state'] ?? '') === 'creating', 409);
+                        $video = $bunny->video($attach);
+                        abort_unless(str_contains($video['title'] ?? '', '['.$data['generation'].']'), 422, 'Video does not match this upload generation.');
+                    }
+                    $this->retry($asset, $data, $attach);
                     break;
                 case 'thumbnail':
                     $request->validate(['thumbnail' => ['required', 'image', 'mimes:jpeg,png', 'max:10240']]);
@@ -122,6 +108,41 @@ class AssetStreamController extends CpController
             'chapters' => $metadata['chapters'] ?? [], 'generating_chapters' => $generating,
             'chapter_generation_failed' => $video && ! $generating && ($metadata['smartGenerateFeaturesStatus']['chapters'] ?? null) === 4,
             'can_edit' => $request->user()->can('edit', $asset)];
+    }
+
+    private function retry($asset, array $data, ?string $attach): void
+    {
+        $failedDirectEncode = ! empty($data['direct_upload']) && empty($data['placeholder'])
+            && ($data['state'] ?? null) === 'remote_unready'
+            && in_array((int) ($data['pending_metadata']['status'] ?? -1), [5, 6], true);
+        try {
+            if (($data['state'] ?? 'not_synced') === 'not_synced' || $failedDirectEncode) {
+                Streams::queue($asset, true);
+            } else {
+                $changes = ['error' => null];
+                if ($attach) {
+                    $changes += ['pending_guid' => $attach, 'state' => 'uploading'];
+                }
+                $asset->set('bunny_stream', array_merge($data, $changes))->saveQuietly();
+                Streams::dispatch($asset);
+            }
+        } catch (\Throwable $e) {
+            // Restore the editor's recovery action only if no worker has advanced the attempt.
+            $attempt = $asset->get('bunny_stream');
+            if (Streams::managed($attempt) && $attempt !== $data && ($current = Streams::fresh($asset->id()))
+                && Streams::persisted($current) === $attempt) {
+                if ($data) {
+                    $current->set('bunny_stream', $data);
+                } else {
+                    $current->remove('bunny_stream');
+                }
+                $current->saveQuietly();
+            }
+            if ($e instanceof \RuntimeException) {
+                abort(409, $e->getMessage());
+            }
+            throw $e;
+        }
     }
 
     private static function streamData($asset): array

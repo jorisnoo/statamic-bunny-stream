@@ -53,7 +53,7 @@ class Streams
         // Database-backed drivers keep no .meta file (the Eloquent driver's metaPath() is the media file).
         $stored = self::fresh($asset->containerHandle().'::'.$originalPath);
 
-        return $stored ? $stored->get('bunny_stream') : $asset->getOriginal('data.bunny_stream');
+        return $stored?->get('bunny_stream');
     }
 
     public static function managed(mixed $value): bool
