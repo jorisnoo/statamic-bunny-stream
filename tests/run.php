@@ -229,6 +229,13 @@ foreach ($migratedRun['files'] as $change) { if ($change['path'] === $revision->
 
 $runs = glob(Journal::directory().'/migration-*.json');
 $run = basename(end($runs), '.json');
+// Simulate a crashed writer leaving its lock behind, then follow the documented recovery.
+Illuminate\Support\Facades\Cache::lock('bunny-stream:migrate', 3600)->get();
+foreach (['migrate-fields' => ['--resume' => $run], 'rollback' => ['run' => $run]] as $command => $arguments) {
+    check($kernel->call('bunny-stream:'.$command, $arguments) === 1 && str_contains($kernel->output(), 'Another migration is running'), $command.' respects the shared migration lock');
+}
+Illuminate\Support\Facades\Cache::lock('bunny-stream:migrate')->forceRelease();
+check($kernel->call('bunny-stream:migrate-fields', ['--resume' => $run]) === 0, 'resume after releasing the abandoned lock: '.$kernel->output());
 $result = $kernel->call('bunny-stream:rollback', ['run' => $run]);
 check($result === 0 && file_get_contents($entryPath) === $entryBefore, 'command rollback restores entry');
 check(file_get_contents($fieldset->path()) === $fieldsetBefore, 'command rollback restores shared fieldset');
