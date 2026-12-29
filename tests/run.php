@@ -573,6 +573,50 @@ check($data['state'] === 'ready' && $data['guid'] === $thirdGuid && ! array_diff
 $dbAsset = new class extends Statamic\Assets\Asset { public function metaPath() { return $this->path(); } };
 $dbAsset->container($container)->path('newer.mp4')->set('bunny_stream', ['state' => 'stale'])->syncOriginal();
 check(Streams::persisted($dbAsset) === Asset::find('videos::newer.mp4')->get('bunny_stream'), 'database-backed assets read their stored stream, not the media file');
+$dbNew = new class extends Statamic\Assets\Asset { public function metaPath() { return $this->path(); } };
+$dbNew->container($container)->path('unsaved-copy.mp4')->set('bunny_stream', $data);
+check(Streams::persisted($dbNew) === null, 'unsaved database-backed assets have no persisted stream');
+$dbStore = new class extends Statamic\Assets\Asset {
+    public static array $records = [];
+    public function metaPath() { return $this->path(); }
+    protected function metaExists() { return isset(self::$records[$this->id()]); }
+    public function meta($key = null) {
+        $meta = self::$records[$this->id()] ?? ['data' => $this->data->all()];
+        return is_null($key) ? $meta : Statamic\Support\Arr::get($meta, $key);
+    }
+    public function writeMeta($meta) { self::$records[$this->id()] = $meta; }
+};
+$assetClass = get_class(app(Statamic\Contracts\Assets\Asset::class));
+$app->bind(Statamic\Contracts\Assets\Asset::class, get_class($dbStore));
+try {
+    $container->disk()->put('db-orig.mp4', $fixture);
+    $dbOrig = Asset::make()->container($container)->path('db-orig.mp4')->set('bunny_stream', $data);
+    $dbOrig->saveQuietly();
+    $pushed = Queue::pushed(SyncVideo::class)->count();
+    (new Statamic\Actions\DuplicateAsset)->run(collect([Asset::find($dbOrig->id())]), []);
+    $dbCopy = Asset::find('videos::db-orig-1.mp4');
+    $dbCopyData = $dbCopy->get('bunny_stream');
+    check(Queue::pushed(SyncVideo::class)->count() === $pushed + 1 && Queue::pushed(SyncVideo::class)->last()->assetId === $dbCopy->id()
+        && $dbCopyData['state'] === 'queued' && $dbCopyData['key'] !== $data['key'] && $dbCopyData['generation'] !== $data['generation']
+        && ! $dbCopyData['guid'] && ! $dbCopyData['legacy_guids']
+        && Asset::find($dbOrig->id())->get('bunny_stream') === $data, 'database-backed duplicate queues an independent stream');
+    // Also cover custom blueprints where bunny_stream is passed through DuplicateAsset without duplicate: false.
+    $container->disk()->put('db-orig-2.mp4', $fixture);
+    $pushed = Queue::pushed(SyncVideo::class)->count();
+    $dbCustomCopy = Asset::make()->container($container)->path('db-orig-2.mp4')
+        ->data(['bunny_stream' => $data, 'duplicated_from' => $dbOrig->id()]);
+    $dbCustomCopy->save();
+    $dbCustomData = Asset::find('videos::db-orig-2.mp4')->get('bunny_stream');
+    check(Queue::pushed(SyncVideo::class)->count() === $pushed + 1 && Queue::pushed(SyncVideo::class)->last()->assetId === $dbCustomCopy->id()
+        && $dbCustomData['state'] === 'queued' && $dbCustomData['key'] !== $data['key'] && $dbCustomData['generation'] !== $data['generation']
+        && ! $dbCustomData['guid'] && ! $dbCustomData['legacy_guids'], 'database-backed duplicate strips inherited stream even if copied by blueprint');
+    foreach (['videos::db-orig.mp4', 'videos::db-orig-1.mp4', 'videos::db-orig-2.mp4'] as $id) {
+        Asset::find($id)?->deleteQuietly();
+    }
+    $dbStore::$records = [];
+} finally {
+    $app->bind(Statamic\Contracts\Assets\Asset::class, $assetClass);
+}
 // Without asset containers the dashboard keeps deleting immediately.
 config(['statamic.bunny-stream.asset_containers' => [], 'statamic.bunny-stream.delete_remote' => false]);
 $deletes = [];
